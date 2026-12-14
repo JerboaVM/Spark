@@ -740,3 +740,101 @@ fn a_guest_cannot_exhaust_host_descriptors() {
         Errno::EOPNOTSUPP
     );
 }
+
+#[test]
+fn random_requests_never_reach_outside_the_share() {
+    // A hostile guest's session, generated: walks through every name a
+    // guest could try (`..`, the links out, names of the outside), and on
+    // what it reaches every operation that opens, writes, creates, links,
+    // renames or removes. Whatever succeeds, the outside stays as it was
+    // and nothing read is the secret.
+    const NAMES: &[&str] = &[
+        "inside", "file", "escape", "abs", "filelink", "dangling", "inner", "..", ".", "new",
+        "outside", "secret", "passwd", "fifo", "a",
+    ];
+    const TARGETS: &[&str] = &["../outside", "/etc", "../../outside/secret", "inside", ".."];
+    let t = Tree::new(false, Limits::default());
+    let fifo = std::ffi::CString::new(t.base.join("share/fifo").to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    // xorshift: the same session on every run.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let pick = |next: &mut dyn FnMut(usize) -> usize| NAMES[next(NAMES.len())].to_string();
+    let mut answered = 0;
+    for _ in 0..4000 {
+        let depth = next(4);
+        let path: Vec<String> = (0..depth).map(|_| pick(&mut next)).collect();
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        // `.` and the like are refused by the walk itself.
+        if t.walk(0, 1, &path).is_err() {
+            continue;
+        }
+        let name = pick(&mut next);
+        let target = TARGETS[next(TARGETS.len())].to_string();
+        let request = match next(10) {
+            0 => Request::Lopen {
+                fid: 1,
+                flags: [0, wire::O_WRONLY, wire::O_RDWR][next(3)] | (next(2) as u32 * 0o1000),
+            },
+            1 => Request::Lcreate {
+                fid: 1,
+                name,
+                flags: wire::O_RDWR,
+                mode: 0o644,
+                gid: 0,
+            },
+            2 => Request::Mkdir {
+                dfid: 1,
+                name,
+                mode: 0o755,
+                gid: 0,
+            },
+            3 => Request::Symlink {
+                dfid: 1,
+                name,
+                target,
+                gid: 0,
+            },
+            4 => Request::Renameat {
+                olddfid: 1,
+                oldname: name,
+                newdfid: 0,
+                newname: pick(&mut next),
+            },
+            5 => Request::Unlinkat {
+                dfid: 1,
+                name,
+                flags: [0, 0x200][next(2)],
+            },
+            6 => setattr(1, 0x8 | 0x1, 0o777, next(64) as u64),
+            7 => Request::Link {
+                dfid: 0,
+                fid: 1,
+                name,
+            },
+            8 => Request::Readlink { fid: 1 },
+            _ => Request::Remove { fid: 1 },
+        };
+        let opened = matches!(request, Request::Lopen { .. } | Request::Lcreate { .. });
+        if t.call(request, b"").is_ok() {
+            answered += 1;
+            if opened {
+                if let Ok(data) = t.read(1) {
+                    assert!(!String::from_utf8_lossy(&data).contains("top secret"));
+                }
+                let _ = t.write(1, b"guest");
+            }
+        }
+        // A remove clunks the fid, whatever its outcome.
+        let _ = t.call(Request::Clunk { fid: 1 }, b"");
+        t.outside_untouched();
+    }
+    assert!(answered > 100, "the session hardly reached the server");
+    t.outside_untouched();
+}

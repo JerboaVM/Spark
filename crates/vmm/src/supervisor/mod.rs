@@ -118,6 +118,12 @@ mod imp {
         json!({"fault_code": code, "fault_message": message.into()})
     }
 
+    fn has_shared_folders(config: &Value) -> bool {
+        config["shared-folders"]
+            .as_array()
+            .is_some_and(|shares| !shares.is_empty())
+    }
+
     fn conflict(code: &str, message: &str) -> Response {
         Response::json(409, &fault(code, message))
     }
@@ -645,6 +651,15 @@ mod imp {
                     "create requires Paused; load requires no active VM",
                 ));
             }
+            // The 9P server's state (the guest's open files, by host
+            // descriptor) cannot be saved, and a guest restored without it
+            // would find its files gone.
+            if create && has_shared_folders(&self.config) {
+                return Ok(conflict(
+                    "SNAPSHOT_UNSUPPORTED",
+                    "a VM with shared folders cannot be snapshotted",
+                ));
+            }
             if create {
                 let op = self.operation_id + 1;
                 let Some(guest) = self.guest.as_mut() else {
@@ -855,6 +870,10 @@ mod imp {
                     check::<jsonconfig::ProfileName>(&value)?;
                     self.config["profile"] = value;
                 }
+                "/shared-folders" => {
+                    check::<Vec<jsonconfig::SharedFolder>>(&value)?;
+                    self.config["shared-folders"] = value;
+                }
                 path if path.starts_with("/drives/") => {
                     let drive: jsonconfig::Drive = check(&value)?;
                     if drive.drive_id != path["/drives/".len()..] {
@@ -1009,6 +1028,15 @@ mod imp {
             assert_eq!(json!(State::NotStarted), "Not started");
             assert_eq!(json!(State::Running), "Running");
             assert_eq!(json!(State::Exited), "Exited");
+        }
+
+        #[test]
+        fn a_vm_with_shared_folders_is_not_snapshotted() {
+            assert!(!has_shared_folders(&json!({"drives": []})));
+            assert!(!has_shared_folders(&json!({"shared-folders": []})));
+            assert!(has_shared_folders(
+                &json!({"shared-folders": [{"tag": "t", "path_on_host": "/srv"}]})
+            ));
         }
 
         #[test]

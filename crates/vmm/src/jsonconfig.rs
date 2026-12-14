@@ -11,7 +11,9 @@
 //! Validation comes in two steps, as before: the shape (no file is touched,
 //! so the API can check a section as it is set) and the files.
 
-use crate::config::{self, Disk, Limits as DeviceLimits, NetBackend, NetSpec, Profile, VmSpec};
+use crate::config::{
+    self, Disk, Limits as DeviceLimits, NetBackend, NetSpec, Profile, Share, VmSpec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +27,8 @@ pub const MAX_MEMORY_MIB: u32 = 8192;
 /// The root disk and the seven volume slots of the contract.
 pub const MAX_DRIVES: usize = 8;
 pub const MAX_USER_MTU: u32 = 9000;
+/// One per PCI slot the machine keeps for virtio-9p.
+pub const MAX_SHARED_FOLDERS: usize = crate::machine::MAX_SHARES;
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 /// The user-mode network is the classic 10.0.2.0/24: the daemon writes the
@@ -57,6 +61,11 @@ pub struct Config {
     /// Extension: the machine profile. `legacy` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileName>,
+    /// Extension: host directories shared with the guest over virtio-9p,
+    /// live. The guest mounts the Nth with `virtfs<N>:/path` in the
+    /// firmware file `mounts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_folders: Vec<SharedFolder>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -131,6 +140,26 @@ pub struct Drive {
     pub copy_on_start: bool,
     #[serde(default)]
     pub is_read_only: bool,
+}
+
+/// A host directory the guest sees live: every 9P request goes to the host,
+/// confined below `path_on_host` (`fs/`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedFolder {
+    /// The virtio-9p mount tag.
+    pub tag: String,
+    pub path_on_host: PathBuf,
+    #[serde(default)]
+    pub is_read_only: bool,
+}
+
+/// A mount tag: 1 to 64 bytes of ASCII letters, digits, `-`, `_` and `.`.
+fn tag_ok(tag: &str) -> bool {
+    (1..=64).contains(&tag.len())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -504,6 +533,7 @@ impl Config {
                 return Err("drive IDs must be unique and nonempty".into());
             }
         }
+        self.validate_shared_folders()?;
         if self.firmware.len() > 64 {
             return Err("at most 64 firmware files".into());
         }
@@ -517,6 +547,31 @@ impl Config {
         }
         for net in &self.network_interfaces {
             self.validate_network(net, security)?;
+        }
+        Ok(())
+    }
+
+    fn validate_shared_folders(&self) -> Result<()> {
+        if self.shared_folders.len() > MAX_SHARED_FOLDERS {
+            return Err(format!("at most {MAX_SHARED_FOLDERS} shared folders"));
+        }
+        let mut tags = BTreeSet::new();
+        for share in &self.shared_folders {
+            if !tag_ok(&share.tag) || !tags.insert(&share.tag) {
+                return Err("shared folder tags must be unique, 1 to 64 bytes of letters, digits, '-', '_' or '.'".into());
+            }
+            let path = &share.path_on_host;
+            if !path.is_absolute()
+                || path.components().any(|c| matches!(c, Component::ParentDir))
+                || path
+                    .to_str()
+                    .is_none_or(|p| p.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "shared folder {}: path_on_host must be an absolute UTF-8 path without '..'",
+                    share.tag
+                ));
+            }
         }
         Ok(())
     }
@@ -605,6 +660,17 @@ impl Config {
                 );
             }
         }
+        for share in &self.shared_folders {
+            let path = &share.path_on_host;
+            let m = std::fs::metadata(path).map_err(|e| file_error(path, e))?;
+            if !m.is_dir() {
+                return Err(format!(
+                    "shared folder {}: {} is not a directory",
+                    share.tag,
+                    path.display()
+                ));
+            }
+        }
         if let Some(path) = self.security.as_ref().and_then(|s| s.unix_stream.as_ref()) {
             private_parent(path)?;
         }
@@ -643,6 +709,16 @@ impl Config {
             .map(|d| Disk {
                 path: d.path_on_host.clone(),
                 read_only: d.is_read_only,
+            })
+            .collect();
+        // Before the guest's mounts and the sandbox, which both read them.
+        spec.shares = self
+            .shared_folders
+            .iter()
+            .map(|s| Share {
+                tag: s.tag.clone(),
+                path: s.path_on_host.clone(),
+                read_only: s.is_read_only,
             })
             .collect();
         spec.fw_cfg = self
@@ -779,7 +855,7 @@ fn private_parent(_path: &Path) -> Result<()> {
 
 /// What a launcher must know before it writes a configuration. The daemon
 /// reads `max_vcpus`, `memory_mib`, `max_drives`, `peer_control`,
-/// `slirp_mtu_max` and `public_egress`.
+/// `slirp_mtu_max`, `public_egress` and `shared_folders`.
 pub fn static_capabilities() -> Value {
     json!({
         "api_version": "1.0",
@@ -803,6 +879,11 @@ pub fn static_capabilities() -> Value {
         // `GET /`'s `exit_code` of a VM that ended cleanly is its program's
         // (the control channel's `EXIT`), not the VMM's own status.
         "program_exit_code": true,
+        // `shared-folders`: host directories the guest sees live over
+        // virtio-9p (at most `max_shared_folders`). A VM with any cannot
+        // be snapshotted.
+        "shared_folders": true,
+        "max_shared_folders": MAX_SHARED_FOLDERS,
         // ARM64: the interrupt controller VMs get ("v3", or "v2" on a
         // GIC-400 host, where snapshots are refused).
         "gic": cfg!(target_arch = "aarch64").then(|| spark_hv::gic_version().name()),
@@ -1135,9 +1216,128 @@ mod tests {
         assert_eq!(c["profiles"], json!(["v1", "legacy"]));
         assert_eq!(c["memory_reclaim"], json!(true));
         assert_eq!(c["program_exit_code"], json!(true));
+        assert_eq!(c["shared_folders"], json!(true));
+        assert_eq!(c["max_shared_folders"], json!(crate::machine::MAX_SHARES));
         // And the configuration it announces is accepted.
         let mut cfg = user();
         cfg.machine_config.memory_reclaim = true;
         assert!(cfg.to_spec().unwrap().memory_reclaim);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("spark-share-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn share(tag: &str, path: &Path, read_only: bool) -> SharedFolder {
+        SharedFolder {
+            tag: tag.into(),
+            path_on_host: path.into(),
+            is_read_only: read_only,
+        }
+    }
+
+    #[test]
+    fn shared_folders_reach_the_spec_the_guest_and_the_sandbox() {
+        let dir = scratch("spec");
+        let (site, data) = (dir.join("site"), dir.join("data"));
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(dir.join("mounts"), "virtfs0:/srv/site\nvirtfs1:/data\n").unwrap();
+        let c: Config = serde_json::from_value(json!({
+            "boot-source": {"kernel_image_path": "/unused"},
+            "profile": "v1",
+            "firmware": {"opt/uni/mounts": dir.join("mounts")},
+            "shared-folders": [
+                {"tag": "virtfs0", "path_on_host": site, "is_read_only": true},
+                {"tag": "virtfs1", "path_on_host": data}
+            ],
+            "security": {"version": 1}
+        }))
+        .unwrap();
+        c.validate_shape().unwrap();
+        // The files: both are directories.
+        for share in &c.shared_folders {
+            assert!(share.path_on_host.is_dir());
+        }
+        let spec = c.to_spec().unwrap();
+        assert_eq!(spec.shares.len(), 2);
+        assert_eq!(
+            (spec.shares[0].tag.as_str(), spec.shares[0].read_only),
+            ("virtfs0", true)
+        );
+        assert_eq!(spec.shares[1].path, data);
+        assert!(!spec.shares[1].read_only);
+        // `virtfs<N>` in `mounts` names the Nth shared folder.
+        let mounts: Vec<_> = spec
+            .guest
+            .mounts
+            .iter()
+            .map(|m| (m.shared_folder, m.index, m.path.as_str()))
+            .collect();
+        assert_eq!(mounts, [(true, 0, "/srv/site"), (true, 1, "/data")]);
+        // Hardened: the VMM may read the first and change the second.
+        let sandbox = spec.sandbox.unwrap();
+        assert!(sandbox.read_only.contains(&site));
+        assert!(!sandbox.read_write.contains(&site));
+        assert!(sandbox.read_write.contains(&data));
+        // The file round-trips, and a configuration without shares writes
+        // no key a daemon would not expect.
+        let again: Config = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(again.shared_folders.len(), 2);
+        assert!(
+            serde_json::to_value(user())
+                .unwrap()
+                .get("shared-folders")
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shared_folders_are_validated_like_drives() {
+        let dir = scratch("check");
+        let file = dir.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let shape = |shares: Vec<SharedFolder>| {
+            let mut c = user();
+            c.shared_folders = shares;
+            c.validate_shape()
+        };
+        assert!(shape(vec![share("virtfs0", &dir, false)]).is_ok());
+        for bad in [
+            vec![share("virtfs0", Path::new("relative/dir"), false)],
+            vec![share("virtfs0", &dir.join("../escape"), false)],
+            vec![share("", &dir, false)],
+            vec![share("a b", &dir, false)],
+            vec![share(&"t".repeat(65), &dir, false)],
+            vec![share("virtfs0", &dir, false), share("virtfs0", &dir, true)],
+            (0..=MAX_SHARED_FOLDERS)
+                .map(|i| share(&format!("virtfs{i}"), &dir, false))
+                .collect(),
+        ] {
+            assert!(shape(bad.clone()).is_err(), "{bad:?}");
+        }
+        // The files: an existing directory, nothing else.
+        let files = |path: &Path| {
+            let mut c = user();
+            c.drives.clear();
+            c.boot_source.kernel_image_path = file.clone();
+            c.shared_folders = vec![share("virtfs0", path, false)];
+            c.validate_files()
+        };
+        assert!(files(&dir).is_ok());
+        assert!(files(&file).unwrap_err().contains("not a directory"));
+        assert!(files(&dir.join("missing")).is_err());
+        // Unknown keys are refused, as everywhere in the file.
+        assert!(
+            serde_json::from_value::<SharedFolder>(
+                json!({"tag": "t", "path_on_host": "/x", "writable": true})
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
