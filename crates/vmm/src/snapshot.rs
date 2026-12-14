@@ -1712,8 +1712,9 @@ mod imp {
             // A VM with shared folders is never snapshotted; a manifest
             // that says otherwise is not loaded.
             rewrite(&|m| {
+                let path = if cfg!(windows) { r"C:\srv" } else { "/srv" };
                 m["config"]["shared-folders"] =
-                    serde_json::json!([{"tag": "t", "path_on_host": "/srv"}]);
+                    serde_json::json!([{"tag": "t", "path_on_host": path}]);
             });
             assert_eq!(
                 restored_config(&target, &current).unwrap_err(),
