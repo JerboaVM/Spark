@@ -247,9 +247,13 @@ impl ShareFs {
     /// Opens a regular file, and nothing else: opening a FIFO or a device
     /// of the host would hand the guest a host object.
     fn regular(&self, dir: RawFd, name: &CStr, flags: i32, perm: u32) -> Result<Arc<dyn HostFile>> {
+        // A device of the host may act on being opened (a tape rewinds, a
+        // terminal becomes the controlling one): what is not a regular file
+        // is refused before the open, and checked again after it.
+        not_special(dir, name)?;
         // Non-blocking so that a FIFO cannot stall the open; it makes no
         // difference to the regular files that pass the check below.
-        let fd = open_at(dir, name, flags | libc::O_NONBLOCK, perm)?;
+        let fd = open_at(dir, name, flags | libc::O_NONBLOCK | libc::O_NOCTTY, perm)?;
         match kind_of(fstat(fd.as_raw_fd())?.st_mode) {
             FileKind::File => Ok(Arc::new(ShareFile(File::from(fd)))),
             FileKind::Dir => Err(Errno::EISDIR),
@@ -386,7 +390,16 @@ impl HostFs for ShareFs {
         let target = self.parent(path)?;
         if let Some(size) = set.size {
             let (dir, name) = target.as_ref().ok_or(Errno::EISDIR)?;
-            let fd = open_at(dir.fd(), name, libc::O_WRONLY | libc::O_NONBLOCK, 0)?;
+            not_special(dir.fd(), name).map_err(|e| match e {
+                Errno::EOPNOTSUPP => Errno::EINVAL,
+                e => e,
+            })?;
+            let fd = open_at(
+                dir.fd(),
+                name,
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+                0,
+            )?;
             match kind_of(fstat(fd.as_raw_fd())?.st_mode) {
                 FileKind::File => {}
                 FileKind::Dir => return Err(Errno::EISDIR),
@@ -563,6 +576,29 @@ fn chmod_at(dir: RawFd, name: &CStr, perm: u32) -> Result<()> {
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Refuses a name that is there and is neither a regular file nor a
+/// directory (a link, a FIFO, a socket, a device), without opening it. A
+/// name that is not there passes: the open that follows creates it or fails.
+fn not_special(dir: RawFd, name: &CStr) -> Result<()> {
+    // SAFETY: an all-zero `stat` is valid to fill.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid C string and out-pointer.
+    let r = unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if r != 0 {
+        return match last() {
+            Errno::ENOENT => Ok(()),
+            e => Err(e),
+        };
+    }
+    match kind_of(st.st_mode) {
+        FileKind::File => Ok(()),
+        FileKind::Dir => Err(Errno::EISDIR),
+        // O_NOFOLLOW refuses it as well; the guest resolves its links.
+        FileKind::Symlink => Err(Errno::ELOOP),
+        _ => Err(Errno::EOPNOTSUPP),
     }
 }
 

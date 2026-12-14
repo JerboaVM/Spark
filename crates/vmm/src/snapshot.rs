@@ -94,6 +94,9 @@ mod imp {
     const MAX_STATE_BYTES: u64 = 256 << 20;
     const MAX_MANIFEST_BYTES: u64 = 1 << 20;
     const UNAVAILABLE: &str = "snapshots are not available in this build";
+    /// The 9P server's open files are host descriptors: nothing a snapshot
+    /// can hold.
+    const SHARED_FOLDERS: &str = "a VM with shared folders cannot be snapshotted";
     /// Guest memory is examined in pieces of this size; a piece of zeros
     /// becomes a hole. A multiple of every host's page size.
     const RAM_PIECE: usize = 64 << 10;
@@ -318,6 +321,9 @@ mod imp {
     pub fn create(machine: &Machine, config: &Config, dir: &Path) -> Result<Components, String> {
         if !AVAILABLE {
             return Err(UNAVAILABLE.into());
+        }
+        if !config.shared_folders.is_empty() {
+            return Err(SHARED_FOLDERS.into());
         }
         // What an earlier capture left; there may be nothing.
         let _ = fs::remove_dir_all(dir);
@@ -742,6 +748,9 @@ mod imp {
             ));
         }
         let mut config = manifest.config;
+        if !config.shared_folders.is_empty() {
+            return Err(SHARED_FOLDERS.into());
+        }
         let networks: Vec<Network> = section(current, "network-interfaces")?;
         if let Some(saved) = config.network_interfaces.first_mut() {
             match networks.as_slice() {
@@ -1700,6 +1709,16 @@ mod imp {
             assert!(restored_config(&target, &current).is_err());
             rewrite(&|m| m["components"]["ram.bin"]["size"] = 4096.into());
             assert!(restored_config(&target, &current).is_err());
+            // A VM with shared folders is never snapshotted; a manifest
+            // that says otherwise is not loaded.
+            rewrite(&|m| {
+                m["config"]["shared-folders"] =
+                    serde_json::json!([{"tag": "t", "path_on_host": "/srv"}]);
+            });
+            assert_eq!(
+                restored_config(&target, &current).unwrap_err(),
+                SHARED_FOLDERS
+            );
             rewrite(&|m| m["unknown"] = 1.into());
             assert!(restored_config(&target, &current).is_err());
             fs::write(&manifest_path, b"{").unwrap();
