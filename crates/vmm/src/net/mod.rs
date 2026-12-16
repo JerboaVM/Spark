@@ -30,6 +30,9 @@ pub struct Stop {
     wake: Condvar,
     /// Ends whatever connection the backend is blocked on.
     hangup: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// What to do when a backend that cannot come back (a helper process)
+    /// ends on its own: the VM ends with it.
+    lost: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Stop {
@@ -58,6 +61,14 @@ impl Stop {
         }
         *slot = hangup;
         true
+    }
+
+    /// Reports that the backend ended without being asked to and cannot
+    /// be restarted.
+    pub fn lost(&self) {
+        if let Some(lost) = &*self.lost.lock().unwrap() {
+            lost();
+        }
     }
 
     pub fn hangup(&self) {
@@ -105,7 +116,16 @@ impl Network {
     /// Creates the device and starts connecting it to its network. The VM
     /// starts whether or not the network is reachable yet, except that a
     /// user-mode network must have started (opened its published ports).
-    pub fn start(spec: &NetSpec, limits: &Limits, helper: Option<Helper>) -> Result<Self, String> {
+    /// `lost` is called if a backend that runs as a helper process (the
+    /// user-mode network, a relay) ends without being stopped: the guest
+    /// would otherwise run on with a dead network card, its published
+    /// ports gone, and nobody outside would know.
+    pub fn start(
+        spec: &NetSpec,
+        limits: &Limits,
+        helper: Option<Helper>,
+        lost: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
         let net = Arc::new(Net::new(
             spec.mac,
             DEFAULT_MTU,
@@ -114,6 +134,7 @@ impl Network {
         ));
         let link = Link::new(net.clone());
         let stop = Arc::new(Stop::default());
+        *stop.lost.lock().unwrap() = Some(lost);
         let thread = match &spec.backend {
             #[cfg(unix)]
             NetBackend::UnixStream { path } => {

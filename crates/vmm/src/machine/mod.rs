@@ -621,7 +621,13 @@ impl Machine {
         // [net] The network device goes in SLOT_NET.
         let network = match &spec.net {
             Some(net) => {
-                let network = net::Network::start(net, &spec.limits, helper.take())?;
+                let weak = Arc::downgrade(&control);
+                let lost = Box::new(move || {
+                    if let Some(control) = weak.upgrade() {
+                        control.finish(EXIT_VMM);
+                    }
+                });
+                let network = net::Network::start(net, &spec.limits, helper.take(), lost)?;
                 pci.insert(SLOT_NET, virtio(SLOT_NET, network.device()))?;
                 Some(network)
             }

@@ -5,7 +5,9 @@
 //! <file>`. It has no access to guest memory: all it shares with the monitor
 //! is a pair of pipes carrying framed Ethernet (its standard input and
 //! output), so a flaw in its protocol stack stays outside the VM's process.
-//! If it dies the guest loses its network, not its life.
+//! If it dies the VM ends (exit status 2, `Failed` under the API): a guest
+//! left running without its network, published ports included, would look
+//! alive to whoever started it and serve nothing.
 //!
 //! It must have started, though: before the guest runs, the monitor waits
 //! for the helper's start report (`spark_usernet::frame`), and a network
@@ -273,7 +275,13 @@ pub fn serve(helper: Helper, link: Arc<Link>, stop: Arc<Stop>) -> io::Result<Joi
                 let error = link.serve(from_helper, to_helper, &hangup);
                 stop.set_hangup(None);
                 if !stop.stopped() {
-                    eprintln!("spark: network: the user-mode network ended: {error}");
+                    eprintln!(
+                        "spark: network: the user-mode network ended: {error}; the VM is stopped"
+                    );
+                    hangup();
+                    child.lock().unwrap().wait();
+                    stop.lost();
+                    return;
                 }
             }
             hangup();
@@ -373,20 +381,76 @@ exit 9
         assert!(!path.exists());
     }
 
+    /// A `Stop` that counts the times its backend was reported lost.
+    fn counting_stop() -> (Arc<Stop>, Arc<AtomicU64>) {
+        let stop = Arc::new(Stop::default());
+        let lost = Arc::new(AtomicU64::new(0));
+        let count = lost.clone();
+        *stop.lost.lock().unwrap() = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        (stop, lost)
+    }
+
     #[test]
-    fn a_helper_that_dies_leaves_the_link_down() {
+    fn a_helper_that_dies_ends_the_vm() {
         let dir = std::env::temp_dir().join(format!("spark-user-dead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let helper = fake_helper(&dir);
         let net = Arc::new(Net::new([2, 0, 0, 0, 0, 1], 1500, 0, 0));
         let link = Link::new(net);
-        let stop = Arc::new(Stop::default());
-        // It started, then exited.
+        let (stop, lost) = counting_stop();
+        // It started, then exited: the VM is told, once.
         let thread = spawn_program(&helper, "{\"die\":1}", link.clone(), stop).unwrap();
         thread.join().unwrap();
         assert!(!link.connected());
-        assert!(link.send(&[0; 60]), "discarded, the VM goes on");
+        assert_eq!(lost.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_killed_from_outside_ends_the_vm() {
+        let dir = std::env::temp_dir().join(format!("spark-user-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let helper = fake_helper(&dir);
+        let net = Arc::new(Net::new([2, 0, 0, 0, 0, 1], 1500, 0, 0));
+        let link = Link::new(net);
+        let (stop, lost) = counting_stop();
+        let started = started(
+            launch_program(&helper, "{\"marker\":true}", None).unwrap(),
+            START_TIMEOUT,
+        )
+        .unwrap();
+        // The only kind of process there is on Unix.
+        let Process::Child(child) = &started.process;
+        let pid = child.id();
+        let thread = serve(started, link.clone(), stop.clone()).unwrap();
+        // SIGKILL, as `kill -9` from a shell or the OOM killer would.
+        // SAFETY: the helper is not reaped until the serving thread sees
+        // it end, so the id is still the helper's.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        thread.join().unwrap();
+        assert!(!link.connected());
+        assert_eq!(lost.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_stopped_with_the_vm_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("spark-user-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let helper = fake_helper(&dir);
+        let net = Arc::new(Net::new([2, 0, 0, 0, 0, 1], 1500, 0, 0));
+        let link = Link::new(net);
+        let (stop, lost) = counting_stop();
+        let thread =
+            spawn_program(&helper, "{\"marker\":true}", link.clone(), stop.clone()).unwrap();
+        stop.stop();
+        thread.join().unwrap();
+        assert_eq!(lost.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
