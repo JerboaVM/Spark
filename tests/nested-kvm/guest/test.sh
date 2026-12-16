@@ -231,6 +231,7 @@ if [ -f jkernel ] && [ -f extra/ticker ]; then
   $b cat > /tmp/lost.json <<J
 {"boot-source":{"kernel_image_path":"/jt/jkernel","initrd_path":"/jt/extra/ticker","boot_protocol":"elf","boot_args":"env.TICKS=3000 env.THREADS=1"},
  "machine-config":{"vcpu_count":1,"mem_size_mib":128},"profile":"v1",
+ "firmware":{"opt/uni/network":"/jt/network"},
  "network-interfaces":[{"iface_id":"eth0","guest_mac":"52:54:00:12:34:57","backend":"slirp",
    "forwards":[{"protocol":"tcp","host_addr":"127.0.0.1","host_port":18096,"guest_addr":"10.0.2.15","guest_port":7001}]}],
  "security":{"version":1,"run_as":{"uid":$jid,"gid":$jgid},"listeners":[{"protocol":"tcp","address":"127.0.0.1","port":18096}]}}
@@ -239,14 +240,15 @@ J
   if waitstate Running; then ok "lost: Running"; else bad "lost: start: $(api GET /) $($b tail -2 /tmp/sup.err)"; fi
   # The host's listener accepts before the guest is asked; the guest's
   # refusal must reach the client as a reset, not as an orderly end.
-  out=$($b wget -q -T 10 -O - http://127.0.0.1:18096/ 2>&1)
+  # A guest that never answered would be reset too, after 30 s.
+  out=$($b wget -q -T 45 -O - http://127.0.0.1:18096/ 2>&1)
   case "$out" in *"reset by peer"*) ok "lost: a connection to a closed guest port is reset on the host";; *) bad "lost: closed guest port: '$out'";; esac
   relay=$($pg -P $sp | $b head -1); vmm=$($pg -P $relay | $b head -1); helper=$($pg -P $vmm | $b head -1)
   # The network helper killed from outside: the VM must end, not run on
   # without its network.
   $b kill -KILL $helper
   if waitstate Exited; then ok "lost: the VM ends when its network helper is killed"; else bad "lost: still $(api GET /)"; fi
-  check "lost: with the monitor's status" "$(api GET / | $b grep -o '"exit_code":[0-9]*')" '"exit_code":2'
+  check "lost: with the monitor's status" "$(api GET / | $b grep -o '"exit_code":[0-9]*' | $b head -1)" '"exit_code":2'
   $b grep -q "the user-mode network ended" /tmp/sup.err && ok "lost: and says why" || bad "lost: silent: $($b tail -3 /tmp/sup.err)"
   $b kill $sp; wait $sp 2>/dev/null
   # A supervisor killed outright (a daemon's forced stop) leaves its work

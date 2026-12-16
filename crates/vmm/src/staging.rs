@@ -143,7 +143,9 @@ fn process_exists(pid: u32) -> bool {
 
 /// Removes, from `base`, the workspaces of processes that no longer exist:
 /// only directories (never a link) with a workspace's exact name, owned by
-/// this user and private to it, as [`Workspace::new`] makes them. Returns
+/// this user (any user, for root, which hands its workspaces to the VM's
+/// identity) and private to it, as [`Workspace::new`] makes them. What is
+/// inside is removed without following links. Returns
 /// how many it removed. A process id that has been reused keeps its
 /// directory until that process is gone too.
 #[cfg(unix)]
@@ -164,7 +166,10 @@ fn sweep(base: &std::path::Path) -> usize {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+        // Root hands a workspace to the identity its VMM runs as
+        // (`run_as`), so the one it made may now be that user's.
+        let ours = meta.uid() == me || me == 0;
+        if !meta.file_type().is_dir() || !ours || meta.mode() & 0o077 != 0 {
             continue;
         }
         if std::fs::remove_dir_all(&path).is_ok() {
