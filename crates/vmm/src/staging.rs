@@ -4,6 +4,10 @@
 //! It holds what must not outlive the VM or be visible to anyone else: the
 //! configuration handed to the VMM child and the private copies of drives
 //! marked `copy_on_start`. It is removed when the value is dropped.
+//!
+//! A process that is killed (`SIGKILL`, as a daemon stops a VM by force)
+//! drops nothing, so on Unix the first workspace a process makes also
+//! removes those that processes of the same user, now gone, left behind.
 
 use crate::jsonconfig::Config;
 use std::path::PathBuf;
@@ -14,6 +18,13 @@ pub struct Workspace(PathBuf);
 impl Workspace {
     /// Creates a fresh directory only its owner can enter.
     pub fn new() -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            static SWEPT: std::sync::Once = std::sync::Once::new();
+            SWEPT.call_once(|| {
+                sweep(&std::env::temp_dir());
+            });
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
@@ -103,6 +114,66 @@ impl Workspace {
     }
 }
 
+/// The process id in a workspace's name, `spark-<pid>-<8 hex digits>`,
+/// exactly as [`Workspace::new`] writes it; `None` for any other name.
+fn owner_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("spark-")?;
+    let (pid, suffix) = rest.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str| s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !digits(pid) || (pid.len() > 1 && pid.starts_with('0')) || !hex(suffix) {
+        return None;
+    }
+    pid.parse().ok().filter(|&pid| pid > 0)
+}
+
+/// Whether a process with this id exists (of any user).
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    // EPERM: it exists, and belongs to someone else.
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Removes, from `base`, the workspaces of processes that no longer exist:
+/// only directories (never a link) with a workspace's exact name, owned by
+/// this user and private to it, as [`Workspace::new`] makes them. Returns
+/// how many it removed. A process id that has been reused keeps its
+/// directory until that process is gone too.
+#[cfg(unix)]
+fn sweep(base: &std::path::Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: a plain query.
+    let me = unsafe { libc::geteuid() };
+    let mut removed = 0;
+    for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(owner_pid) else {
+            continue;
+        };
+        if pid == std::process::id() || process_exists(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -147,5 +218,80 @@ mod tests {
         assert!(path.is_dir() && std::fs::read_dir(&path).unwrap().next().is_none());
         drop(work);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_exact_workspace_names_name_a_process() {
+        assert_eq!(owner_pid("spark-1234-0a1b2c3d"), Some(1234));
+        for name in [
+            "spark-1234-0A1B2C3D",
+            "spark-1234-0a1b2c3",
+            "spark-1234-0a1b2c3d0",
+            "spark-01234-0a1b2c3d",
+            "spark-0-0a1b2c3d",
+            "spark--0a1b2c3d",
+            "spark-12a4-0a1b2c3d",
+            "spark-1234",
+            "spark-user-1234",
+            "spark-usernet-1234-0.json",
+            "xspark-1234-0a1b2c3d",
+        ] {
+            assert_eq!(owner_pid(name), None, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspaces_of_dead_processes_are_swept_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = Workspace::new().unwrap();
+        let at = |name: &str| base.0.join(name);
+        // A process that has exited: its id is free (until reused).
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let private = |name: &str| {
+            std::fs::create_dir(at(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            std::fs::write(at(name).join("config.json"), b"{}").unwrap();
+            std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        // Left by a dead process: removed, with what it holds.
+        private(&format!("spark-{dead}-0000abcd"));
+        // A living process's (this one's, and its parent's): kept.
+        private(&format!("spark-{}-0000abcd", std::process::id()));
+        // SAFETY: a plain query.
+        let parent = unsafe { libc::getppid() };
+        private(&format!("spark-{parent}-0000abcd"));
+        // Not a workspace's exact name: kept.
+        private(&format!("spark-{dead}-0000ABCF"));
+        private(&format!("spark-{dead}-keep"));
+        // Readable by others, so not made by Workspace::new: kept.
+        private(&format!("spark-{dead}-0000beef"));
+        std::fs::set_permissions(
+            at(&format!("spark-{dead}-0000beef")),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // A link with a workspace's name: kept, and what it points at too.
+        let target = at("target");
+        private("target");
+        std::os::unix::fs::symlink(&target, at(&format!("spark-{dead}-0000cafe"))).unwrap();
+        // A file with a workspace's name: kept.
+        std::fs::write(at(&format!("spark-{dead}-0000f00d")), b"").unwrap();
+
+        assert_eq!(sweep(&base.0), 1);
+        assert!(!at(&format!("spark-{dead}-0000abcd")).exists());
+        for kept in [
+            format!("spark-{}-0000abcd", std::process::id()),
+            format!("spark-{parent}-0000abcd"),
+            format!("spark-{dead}-0000ABCF"),
+            format!("spark-{dead}-keep"),
+            format!("spark-{dead}-0000beef"),
+            format!("spark-{dead}-0000f00d"),
+            "target/config.json".to_string(),
+        ] {
+            assert!(at(&kept).exists(), "{kept}");
+        }
+        assert!(std::fs::symlink_metadata(at(&format!("spark-{dead}-0000cafe"))).is_ok());
     }
 }
