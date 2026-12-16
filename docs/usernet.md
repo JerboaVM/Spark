@@ -23,6 +23,21 @@ exit without one or 30 s of silence fails the VM's start with that reason
 (state `Failed` under the API, a nonzero exit without it), and the helper
 is ended and waited for.
 
+Once the guest runs, the helper ending on its own (killed, crashed, its
+pipes broken) ends the VM: the VMM logs `the user-mode network ended: …;
+the VM is stopped` and exits with status 2 (`Exited` with exit code 2 and a
+`VMM_EXIT` fault under the API). A guest left running without its network
+would keep looking alive to whoever started it while its published ports
+answer nothing.
+
+A connection to a forward is accepted by the host's listening socket before
+the guest is asked. When the guest refuses it (nothing listens on that
+port) or does not answer within 30 s, the host side is closed with a reset
+(`SO_LINGER` 0), so the client sees what a closed port gives instead of a
+connection that opened and then ended in order. The connect itself still
+succeeds: a client that only connects cannot tell, one that reads gets
+`ECONNRESET`.
+
     spark usernet --config <file> [--stats <file>]
 
 With `--stats`, the counters are also written to that file (replaced in one
@@ -176,7 +191,9 @@ and output are dropped and counted (`drop_input_overflow`,
 `drop_malformed`, `drop_spoofed_source`, `drop_unsupported`,
 `drop_fragment`, `drop_policy_tcp`, `drop_policy_udp`, `drop_flow_limit`,
 `drop_input_overflow`, `drop_output_overflow`, `drop_host_busy`,
-`tcp_connect_failed`, `tcp_timeouts`.
+`tcp_connect_failed`, `tcp_timeouts`, `tcp_inbound_refused` (connections to a
+forward the guest refused or did not answer within 30 s: the host side gets
+a reset, as from a closed port).
 
 ## Differences from libslirp as the first Spark used it
 
