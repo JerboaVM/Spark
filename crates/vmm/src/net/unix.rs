@@ -105,6 +105,19 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 
 /// Starts the thread that keeps `link` connected to the switch at `path`.
 pub fn spawn(path: PathBuf, link: Arc<Link>, stop: Arc<Stop>) -> io::Result<JoinHandle<()>> {
+    let shown = path.clone();
+    spawn_reporting(path, link, stop, move |text| {
+        eprintln!("spark: network: {}: {text}", shown.display());
+    })
+}
+
+/// `spawn`, with the link's changes of state told to `tell`.
+fn spawn_reporting(
+    path: PathBuf,
+    link: Arc<Link>,
+    stop: Arc<Stop>,
+    mut tell: impl FnMut(&str) + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("net-unix".into())
         .spawn(move || {
@@ -113,7 +126,7 @@ pub fn spawn(path: PathBuf, link: Arc<Link>, stop: Arc<Stop>) -> io::Result<Join
             let mut last = String::new();
             let mut report = |text: String| {
                 if text != last {
-                    eprintln!("spark: network: {}: {text}", path.display());
+                    tell(&text);
                     last = text;
                 }
             };
@@ -134,6 +147,10 @@ pub fn spawn(path: PathBuf, link: Arc<Link>, stop: Arc<Stop>) -> io::Result<Join
                         report("connected".into());
                         let error = link.serve(&reader, &writer, &hangup);
                         stop.set_hangup(None);
+                        // Stopping hung the link up: that is no failure.
+                        if stop.stopped() {
+                            break;
+                        }
                         report(format!("link down: {error}"));
                     }
                     Err(e) => report(format!("cannot connect: {e}")),
@@ -202,7 +219,12 @@ mod tests {
         let net = Arc::new(Net::new([2, 0, 0, 0, 0, 1], 1500, 0, 0));
         let link = Link::new(net.clone());
         let stop = Arc::new(Stop::default());
-        let thread = spawn(path.clone(), link.clone(), stop.clone()).unwrap();
+        let told = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let thread = spawn_reporting(path.clone(), link.clone(), stop.clone(), {
+            let told = told.clone();
+            move |text| told.lock().unwrap().push(text.to_string())
+        })
+        .unwrap();
 
         let (mut first, _) = listener.accept().unwrap();
         send_until_taken(&link, &[0x5a; 64]);
@@ -236,6 +258,12 @@ mod tests {
         thread.join().unwrap();
         let mut rest = Vec::new();
         assert_eq!(second.read_to_end(&mut rest).unwrap(), 0);
+        // The switch going away is told; the link the stop hung up is not.
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert_eq!(told[0], "connected");
+        assert!(told[1].starts_with("link down: "), "{told:?}");
+        assert_eq!(told[2], "connected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

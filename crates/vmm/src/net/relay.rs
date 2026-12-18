@@ -61,9 +61,23 @@ struct Current {
 pub fn relay<C: Connection>(
     path: &Path,
     connect: impl Fn(&Path) -> io::Result<C> + Sync,
+    from_monitor: impl Read,
+    to_monitor: impl Write + Send,
+    reconnect: Duration,
+) -> io::Error {
+    relay_reporting(path, connect, from_monitor, to_monitor, reconnect, |text| {
+        eprintln!("spark: network: {}: {text}", path.display());
+    })
+}
+
+/// `relay`, with the link's changes of state told to `tell`.
+fn relay_reporting<C: Connection>(
+    path: &Path,
+    connect: impl Fn(&Path) -> io::Result<C> + Sync,
     mut from_monitor: impl Read,
     mut to_monitor: impl Write + Send,
     reconnect: Duration,
+    mut tell: impl FnMut(&str) + Send,
 ) -> io::Error {
     let current: Mutex<Option<Current>> = Mutex::new(None);
     // What ends the connection in use, kept apart from the writer: a
@@ -79,7 +93,7 @@ pub fn relay<C: Connection>(
             let mut last = String::new();
             let mut report = |text: String| {
                 if text != last {
-                    eprintln!("spark: network: {}: {text}", path.display());
+                    tell(&text);
                     last = text;
                 }
             };
@@ -121,6 +135,11 @@ pub fn relay<C: Connection>(
                             }
                         }
                         *hang_up.lock().unwrap() = None;
+                        // The monitor is gone, and the relay hung the link
+                        // up: that is no failure.
+                        if done.load(Ordering::SeqCst) {
+                            break;
+                        }
                         report(format!("link down: {why}"));
                     }
                     Err(e) => report(format!("cannot connect: {e}")),
@@ -404,6 +423,40 @@ mod tests {
         drop(monitor);
         assert_eq!(relay.join().unwrap().kind(), io::ErrorKind::UnexpectedEof);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_monitor_that_leaves_ends_the_link_without_a_failure() {
+        let dir = std::env::temp_dir().join(format!("spark-relay-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("switch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (monitor, relay_end) = UnixStream::pair().unwrap();
+        let (relay_in, relay_out) = (relay_end.try_clone().unwrap(), relay_end);
+        let told = Arc::new(Mutex::new(Vec::<String>::new()));
+        let relay = std::thread::spawn({
+            let (path, told) = (path.clone(), told.clone());
+            move || {
+                relay_reporting(
+                    &path,
+                    |p| UnixStream::connect(p),
+                    relay_in,
+                    relay_out,
+                    Duration::from_millis(50),
+                    move |text| told.lock().unwrap().push(text.to_string()),
+                )
+            }
+        });
+        let (switch, _) = listener.accept().unwrap();
+        while told.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(monitor);
+        assert_eq!(relay.join().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(*told.lock().unwrap(), ["connected"]);
+        drop(switch);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
