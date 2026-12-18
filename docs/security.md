@@ -582,10 +582,37 @@ is two anonymous pipes, which the broker hands on to the VMM untouched.
 | `rss_mib` on Linux, confined | also `memory.max` of the VM's cgroup (VMM and helper together, no swap); plus `pids.max = 512` |
 | `cpu_percent` (Linux) | `cpu.max` of the VM's cgroup: hundredths of one processor, 0 for none. Refused on other hosts. Without a writable cgroup (an ordinary user without delegation) a message says the ceiling is not in force |
 | `disk_*`, `network_*` | token buckets in the devices, on every host |
+| `console_file_bytes` | the VMM, when its standard output (the guest's console) is a regular file (Unix): past this size (default 16 MiB, 0 for none, else 1 MiB..1 GiB) and with no reader holding a `flock` on the file, it keeps the newest quarter after a line `spark: console: dropped the oldest N bytes`. See "The console file" |
 
 macOS: a finite inherited `RLIMIT_CPU` is refused
 (`HVF_UNSUPPORTED_INHERITED_CPU_LIMIT`), because it stalls
 Hypervisor.framework; `cpu_seconds` is therefore sampled, not a kernel limit.
+
+## The console file
+
+A host can give the VMM a regular file as its standard output instead of
+a pipe, so that the guest's console outlives the host's own process. The
+host follows the file and trims it; while it does not (it is gone, or
+restarting), `limits.console_file_bytes` keeps the file bounded. The
+contract with the host that reads it:
+
+- The host opens the VMM's handle for reading and writing, with
+  `O_APPEND`. The confined VMM cannot open the path again: it reads the
+  newest output back through that handle. A handle opened write-only is
+  still bounded, but keeps only the line below.
+- While the host follows the file it holds a shared `flock` on a
+  descriptor of its own. The VMM checks the size after each chunk of
+  console output; past the bound it takes an exclusive `flock` without
+  waiting, and gives up if the host holds one: then trimming is the host's
+  business.
+- Holding the lock, the VMM keeps the newest quarter of the bound (from the
+  first line that starts within its first 4 KiB), empties the file and
+  writes `spark: console: dropped the oldest N bytes`, then that output.
+- A host that opens a file a VMM may be writing (a VMM it takes over) takes
+  its shared lock before it looks at the size. A host that reads without
+  the lock knows the file was rewritten when it is shorter than what it has
+  read, and reads it again from the start.
+- Windows: not bounded. The host's append-only handle cannot be truncated.
 
 ## Known gaps
 

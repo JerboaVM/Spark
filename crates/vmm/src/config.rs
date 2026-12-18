@@ -131,6 +131,9 @@ pub struct Limits {
     pub disk_operations_per_second: u64,
     pub network_bytes_per_second: u64,
     pub network_packets_per_second: u64,
+    /// The console file's bound while nobody reads it (`console_file.rs`);
+    /// 0 is none.
+    pub console_file_bytes: u64,
 }
 
 pub const USAGE: &str = "\
@@ -264,7 +267,10 @@ pub fn parse(args: &[String]) -> Result<VmSpec, String> {
         memory_reclaim: false,
         net: None,
         shares: Vec::new(),
-        limits: Limits::default(),
+        limits: Limits {
+            console_file_bytes: crate::console_file::DEFAULT_BYTES,
+            ..Limits::default()
+        },
         confine: false,
         run_as: None,
         sandbox: None,

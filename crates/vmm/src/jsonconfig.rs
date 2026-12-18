@@ -378,6 +378,9 @@ pub struct Limits {
     pub disk_operations_per_second: u64,
     pub network_bytes_per_second: u64,
     pub network_packets_per_second: u64,
+    /// The console file's bound while nobody reads it, when the console
+    /// goes to a regular file (`console_file.rs`); 0 is none.
+    pub console_file_bytes: u64,
 }
 
 impl Default for Limits {
@@ -394,6 +397,7 @@ impl Default for Limits {
             disk_operations_per_second: 250_000,
             network_bytes_per_second: 0,
             network_packets_per_second: 0,
+            console_file_bytes: crate::console_file::DEFAULT_BYTES,
         }
     }
 }
@@ -421,6 +425,9 @@ impl Limits {
             || !(self.cpu_percent == 0 || (1..=6400).contains(&self.cpu_percent))
         {
             return Err("invalid limits v1: open_files 64..4096, file_size_bytes 1 MiB..1 TiB, cpu_seconds 1..31536000, rss_mib 64..32768, nice 0..19".into());
+        }
+        if self.console_file_bytes != 0 && !(1 << 20..=1 << 30).contains(&self.console_file_bytes) {
+            return Err("limits.console_file_bytes is 0 (no bound) or 1 MiB..1 GiB".into());
         }
         Ok(())
     }
@@ -735,6 +742,7 @@ impl Config {
             disk_operations_per_second: self.limits.disk_operations_per_second,
             network_bytes_per_second: self.limits.network_bytes_per_second,
             network_packets_per_second: self.limits.network_packets_per_second,
+            console_file_bytes: self.limits.console_file_bytes,
         };
         spec.net = match self.network_interfaces.first() {
             None => None,
@@ -1172,6 +1180,30 @@ mod tests {
         }
         c.network_interfaces[0].mtu = None;
         assert!(!serde_json::to_string(&c).unwrap().contains("mtu"));
+    }
+
+    #[test]
+    fn the_console_file_bound_defaults_and_is_checked() {
+        let c = user();
+        assert_eq!(c.limits.console_file_bytes, 16 << 20);
+        assert_eq!(c.to_spec().unwrap().limits.console_file_bytes, 16 << 20);
+        for (bytes, ok) in [
+            (0, true),
+            (1 << 20, true),
+            (1 << 30, true),
+            (4096, false),
+            ((1 << 30) + 1, false),
+        ] {
+            let mut c = user();
+            c.limits.console_file_bytes = bytes;
+            assert_eq!(c.limits.validate().is_ok(), ok, "{bytes}");
+        }
+        let c: Config = serde_json::from_value(json!({
+            "boot-source": {"kernel_image_path": "/unused", "boot_protocol": "elf"},
+            "limits": {"version": 1, "console_file_bytes": 0}
+        }))
+        .unwrap();
+        assert_eq!(c.to_spec().unwrap().limits.console_file_bytes, 0);
     }
 
     #[test]
