@@ -15,6 +15,7 @@
 //! - `spark --vmm-child ...`: internal, the supervisor's VMM child.
 
 mod config;
+mod console_file;
 mod firmware;
 mod gdb;
 mod jsonconfig;
@@ -124,7 +125,8 @@ fn run(spec: &config::VmSpec) -> Result<u8, String> {
     // Rate limiters and device timers count in milliseconds.
     spark_usernet::precise_timers();
     if !spec.confine {
-        let vm = machine::Machine::start(spec, Box::new(std::io::stdout()))?;
+        let vm =
+            machine::Machine::start(spec, console_file::output(spec.limits.console_file_bytes))?;
         return Ok(vm.wait());
     }
     // Confined, the monitor needs a directory of its own to write in.
@@ -149,7 +151,7 @@ fn run(spec: &config::VmSpec) -> Result<u8, String> {
         let profile = spec.sandbox.as_ref().expect("set above");
         return sandbox::run_confined(profile, helper_config(&spec), &[], None);
     }
-    let vm = machine::Machine::start(&spec, Box::new(std::io::stdout()))?;
+    let vm = machine::Machine::start(&spec, console_file::output(spec.limits.console_file_bytes))?;
     Ok(vm.wait())
 }
 

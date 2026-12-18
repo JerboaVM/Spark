@@ -107,7 +107,7 @@ fn boot(config: &Config, restore: Option<crate::machine::Restore>) -> Result<Mac
     apply_limits(&config.limits)?;
     // Rate limiters and device timers count in milliseconds.
     spark_usernet::precise_timers();
-    let out = Box::new(std::io::stdout());
+    let out = crate::console_file::output(spec.limits.console_file_bytes);
     match restore {
         Some(restore) => Machine::restore(&spec, out, restore),
         None => Machine::start(&spec, out),
