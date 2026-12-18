@@ -222,6 +222,46 @@ J
   check "ticker: no cgroup is left behind" "$($b ls /sys/fs/cgroup/spark 2>/dev/null | $b grep -c '^spark-')" 0
   $b grep -vE "Spark API|^$" /tmp/sup.err | $b head -3
 fi
+if [ -f jkernel ] && [ -f extra/ticker ]; then
+  echo "JT: == new kernel under the supervisor: a closed forwarded port, a lost network, a killed supervisor"
+  waitstate() { i=0; while [ $i -lt 400 ]; do api GET / | $b grep -q "\"state\":\"$1\"" && return 0; $b sleep 0.05; i=$((i+1)); done; return 1; }
+  sup() { $b rm -f $S; ./spark --api-sock $S "$@" >> /tmp/sup.log 2>>/tmp/sup.err & sp=$!; i=0; while [ ! -S $S ] && [ $i -lt 100 ]; do $b sleep 0.05; i=$((i+1)); done; }
+  jid=$($b id -u jt); jgid=$($b id -g jt); : > /tmp/sup.log; : > /tmp/sup.err
+  # The ticker listens on nothing: the forward's guest port is closed.
+  $b cat > /tmp/lost.json <<J
+{"boot-source":{"kernel_image_path":"/jt/jkernel","initrd_path":"/jt/extra/ticker","boot_protocol":"elf","boot_args":"env.TICKS=3000 env.THREADS=1"},
+ "machine-config":{"vcpu_count":1,"mem_size_mib":128},"profile":"v1",
+ "firmware":{"opt/uni/network":"/jt/network"},
+ "network-interfaces":[{"iface_id":"eth0","guest_mac":"52:54:00:12:34:57","backend":"slirp",
+   "forwards":[{"protocol":"tcp","host_addr":"127.0.0.1","host_port":18096,"guest_addr":"10.0.2.15","guest_port":7001}]}],
+ "security":{"version":1,"run_as":{"uid":$jid,"gid":$jgid},"listeners":[{"protocol":"tcp","address":"127.0.0.1","port":18096}]}}
+J
+  sup --config-file /tmp/lost.json
+  if waitstate Running; then ok "lost: Running"; else bad "lost: start: $(api GET /) $($b tail -2 /tmp/sup.err)"; fi
+  # The host's listener accepts before the guest is asked; the guest's
+  # refusal must reach the client as a reset, not as an orderly end.
+  # A guest that never answered would be reset too, after 30 s.
+  out=$($b wget -q -T 45 -O - http://127.0.0.1:18096/ 2>&1)
+  case "$out" in *"reset by peer"*) ok "lost: a connection to a closed guest port is reset on the host";; *) bad "lost: closed guest port: '$out'";; esac
+  relay=$($pg -P $sp | $b head -1); vmm=$($pg -P $relay | $b head -1); helper=$($pg -P $vmm | $b head -1)
+  # The network helper killed from outside: the VM must end, not run on
+  # without its network.
+  $b kill -KILL $helper
+  if waitstate Exited; then ok "lost: the VM ends when its network helper is killed"; else bad "lost: still $(api GET /)"; fi
+  check "lost: with the monitor's status" "$(api GET / | $b grep -o '"exit_code":[0-9]*' | $b head -1)" '"exit_code":2'
+  $b grep -q "the user-mode network ended" /tmp/sup.err && ok "lost: and says why" || bad "lost: silent: $($b tail -3 /tmp/sup.err)"
+  $b kill $sp; wait $sp 2>/dev/null
+  # A supervisor killed outright (a daemon's forced stop) leaves its work
+  # directory; the next one started by the same user removes it.
+  sup --config-file /tmp/lost.json; waitstate Running
+  old=$sp; $b kill -KILL $old; wait $old 2>/dev/null
+  i=0; while $pg -f vmm-child > /dev/null && [ $i -lt 100 ]; do $b sleep 0.1; i=$((i+1)); done
+  check "stale: a killed supervisor leaves its work directory" "$($b ls -d /tmp/spark-$old-* 2>/dev/null | $b wc -l)" 1
+  sup
+  check "stale: the next supervisor removes it" "$($b ls -d /tmp/spark-$old-* 2>/dev/null | $b wc -l)" 0
+  $b kill $sp; wait $sp 2>/dev/null
+  check "stale: nothing is left in the temporary directory" "$($b ls /tmp | $b grep -c '^spark-[0-9]*-')" 0
+fi
 if [ -f jkernel ] && [ -f extra/ticker ] && [ -x cycles ] && [ -x burrow ]; then
   echo "JT: == new kernel, v1 with its control channel, a network and a volume: snapshot cycles"
   # crates/vmm/tests/snapshot_cycles.rs, run by root for a VM that runs as

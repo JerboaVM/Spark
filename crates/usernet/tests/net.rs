@@ -692,6 +692,50 @@ fn tcp_forwards_reach_a_listener_in_the_guest() {
     assert_eq!(stats.tcp_flows_inbound, 1);
 }
 
+#[test]
+fn a_forward_to_a_closed_guest_port_is_reset_on_the_host() {
+    let host_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let policy = format!(
+        r#"{{"listeners":[{{"protocol":"tcp","address":"127.0.0.1","port":{host_port}}}]}}"#
+    );
+    let forwards = format!(
+        r#"[{{"protocol":"tcp","host_addr":"127.0.0.1","host_port":{host_port},
+             "guest_addr":"10.0.2.15","guest_port":81}}]"#
+    );
+    // Nothing listens on port 81 in the guest: its stack answers the
+    // network's SYN with a reset.
+    let mut sim = Sim::start(&policy, &forwards);
+    let client = std::thread::spawn(move || {
+        let mut stream = loop {
+            match TcpStream::connect(("127.0.0.1", host_port)) {
+                Ok(stream) => break stream,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        stream.read(&mut byte).map_err(|e| e.kind())
+    });
+    sim.until(Duration::from_secs(10), "the client to finish", |_| {
+        client.is_finished()
+    });
+    // A reset, as a closed port gives; not an orderly end (Ok(0)) of a
+    // connection that seemed to work, which a health check counts as up.
+    assert_eq!(
+        client.join().unwrap(),
+        Err(std::io::ErrorKind::ConnectionReset)
+    );
+    let stats = sim.finish();
+    assert_eq!(stats.tcp_flows_inbound, 1);
+    assert_eq!(stats.tcp_inbound_refused, 1);
+}
+
 /// What the network sent to the guest, without the guest's stack seeing
 /// it: a guest whose card is not up yet.
 fn unheard(sim: &mut Sim, limit: Duration, what: &str, done: impl Fn(&[u8]) -> bool) {

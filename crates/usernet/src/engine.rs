@@ -88,6 +88,9 @@ pub struct Stats {
     pub drop_host_busy: u64,
     pub tcp_connect_failed: u64,
     pub tcp_timeouts: u64,
+    /// Connections to a forward that the guest refused (or never
+    /// answered): each was reset on the host side.
+    pub tcp_inbound_refused: u64,
 }
 
 /// smoltcp's view of the wire: frames queued in, framed bytes queued out.
@@ -159,6 +162,11 @@ struct TcpFlow {
     syn: Option<Vec<u8>>,
     /// The socket has left the listening state at least once.
     active: bool,
+    /// Accepted on a forward: the host side connected before the guest
+    /// was asked.
+    inbound: bool,
+    /// The guest's side reached the established state at least once.
+    answered: bool,
     readable: bool,
     writable: bool,
     host_eof: bool,
@@ -645,6 +653,8 @@ impl Engine {
                 socket: None,
                 syn: Some(syn),
                 active: false,
+                inbound: false,
+                answered: false,
                 readable: false,
                 writable: false,
                 host_eof: false,
@@ -788,6 +798,8 @@ impl Engine {
                     socket: Some(self.sockets.add(socket)),
                     syn: None,
                     active: true,
+                    inbound: true,
+                    answered: false,
                     readable: true,
                     writable: true,
                     host_eof: false,
@@ -820,6 +832,23 @@ impl Engine {
             let state = socket.state();
             if state != State::Listen {
                 flow.active = true;
+            }
+            if !matches!(state, State::Listen | State::SynSent | State::Closed) {
+                flow.answered = true;
+            }
+            // A host's connection to a forward is accepted before the
+            // guest is asked (a listening socket completes the handshake
+            // by itself). If the guest refuses it, or never answers, the
+            // host's peer must not see a connection that worked and then
+            // ended in order: it gets a reset, as a closed port gives. A
+            // guest silent for as long as a connection may take to be
+            // made counts as a refusal too.
+            let unanswered = now.duration_since(flow.since) > CONNECT_TIMEOUT;
+            if flow.inbound && !flow.answered && (state == State::Closed || unanswered) {
+                reset_on_close(&flow.host);
+                self.stats.tcp_inbound_refused += 1;
+                finished.push(token);
+                continue;
             }
             // Closed by both sides, or reset by the guest. When the host
             // closed first, the guest's last bytes may still be queued here
@@ -1342,6 +1371,48 @@ fn remember(flow: &mut UdpFlow, host: SocketAddrV4, visible: SocketAddrV4, now: 
         let at = flow.next_peer % MAX_UDP_PEERS;
         flow.peers[at] = peer;
         flow.next_peer = flow.next_peer.wrapping_add(1);
+    }
+}
+
+/// Makes closing `stream` send a reset instead of a FIN (`SO_LINGER` on,
+/// with a zero timeout). The close itself is the caller's: dropping it.
+fn reset_on_close(stream: &TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a valid descriptor and a `linger` of the size given.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{LINGER, SO_LINGER, SOL_SOCKET, setsockopt};
+        let linger = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a valid socket and a `LINGER` of the size given.
+        unsafe {
+            setsockopt(
+                stream.as_raw_socket() as _,
+                SOL_SOCKET,
+                SO_LINGER,
+                (&raw const linger).cast(),
+                size_of::<LINGER>() as i32,
+            )
+        };
     }
 }
 
