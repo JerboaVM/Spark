@@ -417,13 +417,14 @@ mod imp {
     }
 
     /// SHA-256 of this executable: the build a snapshot's state belongs to.
+    /// The build this process runs, even when an update has replaced its
+    /// file since (`own_exe`).
     fn build_sha256() -> Result<String, String> {
         static BUILD: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
         BUILD
             .get_or_init(|| {
-                let path = std::env::current_exe().map_err(|e| format!("this executable: {e}"))?;
-                let file = File::open(&path).map_err(|e| at(&path, e))?;
-                Ok(hash_file(&file, &path, None)?.sha256)
+                let file = crate::own_exe::file()?;
+                Ok(hash_file(file, Path::new("this executable"), None)?.sha256)
             })
             .clone()
     }

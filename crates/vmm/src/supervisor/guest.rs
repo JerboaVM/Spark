@@ -142,8 +142,13 @@ impl Guest {
         notices: mpsc::Sender<Notice>,
     ) -> Result<Self, String> {
         let config_path = work.write_config(config)?;
-        let exe = std::env::current_exe().map_err(|e| format!("own executable: {e}"))?;
+        // The build this supervisor runs, though an update replaced it.
+        let exe = crate::own_exe::program().map_err(|e| format!("own executable: {e}"))?;
         let mut command = std::process::Command::new(exe);
+        #[cfg(unix)]
+        if let Some(name) = crate::own_exe::name() {
+            std::os::unix::process::CommandExt::arg0(&mut command, name);
+        }
         command
             .arg("--vmm-child")
             .arg("--config-file")

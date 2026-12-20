@@ -28,6 +28,10 @@ is never replaced. Every drive is copied into the snapshot as `disk-N.bin`
 (the root first, then the others in their order), with a clone where the
 file system makes them.
 
+The snapshot names the Spark build that took it: the one the supervisor
+runs, even when an update has replaced Spark's file since the VM started.
+Such a snapshot is restored by that build, not by the new one.
+
 A VM with shared folders (`shared-folders` in its configuration) is not
 captured: the answer is `409` with the fault code `SNAPSHOT_UNSUPPORTED`.
 What the guest holds open in a shared folder is a host descriptor of the

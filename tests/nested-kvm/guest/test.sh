@@ -268,7 +268,7 @@ if [ -f jkernel ] && [ -f extra/ticker ] && [ -x cycles ] && [ -x burrow ]; then
   # jt, as a daemon runs one: each cycle checks the guest still serves
   # without a reboot, its journal on the volume, and signals through the
   # control channel; the last Shutdown must end the program with 7.
-  $b rm -rf /tmp/cycles
+  $b rm -rf /tmp/cycles /tmp/cycles-replaced
   SPARK_BIN=/jt/spark SPARK_CYCLES_KERNEL=/jt/jkernel SPARK_CYCLES_PROGRAM=/jt/extra/ticker \
     SPARK_CYCLES_BURROW=/jt/burrow SPARK_CYCLES=${SNAPSHOTS:-5} SPARK_CYCLES_DIR=/tmp/cycles \
     SPARK_CYCLES_RUN_AS="$($b id -u jt):$($b id -g jt)" ./cycles --nocapture > /tmp/cy.log 2>&1
@@ -280,6 +280,9 @@ if [ -f jkernel ] && [ -f extra/ticker ] && [ -x cycles ] && [ -x burrow ]; then
   else
     check "cycles: served, journal whole, signals through the control channel, Shutdown ends with 7" "$passed" "${SNAPSHOTS:-5}"
   fi
+  # The same file's other test: Spark's file replaced while its VM runs.
+  check "cycles: after Spark's file is replaced, the VM snapshots, starts again and restores" \
+    "$($b grep -c '^replaced binary: passed$' /tmp/cy.log)" 1
   check "cycles: no cgroup is left behind" "$($b ls /sys/fs/cgroup/spark 2>/dev/null | $b grep -c '^spark-')" 0
 fi
 if [ -x unit ]; then

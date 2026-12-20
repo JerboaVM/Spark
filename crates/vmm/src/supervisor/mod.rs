@@ -172,6 +172,9 @@ mod imp {
     pub fn serve(socket: &Path, initial: Option<Config>) -> Result<u8, String> {
         let api = transport::bind(socket)?;
         termination::install();
+        // Its own file, before an update can replace it: what a snapshot
+        // names as the build it belongs to.
+        crate::own_exe::remember();
         // Before the first request is read and the first VMM started.
         crate::sandbox::supervisor()?;
         let (notices, inbox) = mpsc::channel();
