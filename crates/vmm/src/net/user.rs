@@ -146,6 +146,12 @@ fn adopt() -> Option<Helper> {
 fn launch_program(program: &Path, config: &str, run_as: Option<(u32, u32)>) -> io::Result<Helper> {
     let file = write_config(config)?;
     let mut command = Command::new(program);
+    #[cfg(target_os = "linux")]
+    if program == Path::new(crate::own_exe::LINUX_SELF)
+        && let Some(name) = crate::own_exe::name()
+    {
+        std::os::unix::process::CommandExt::arg0(&mut command, name);
+    }
     #[cfg(unix)]
     if let Some((uid, gid)) = run_as {
         use std::os::unix::process::CommandExt;
@@ -179,7 +185,7 @@ pub fn launch_relay(socket: &Path) -> io::Result<Helper> {
     if let Some(helper) = adopt() {
         return Ok(helper);
     }
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = Command::new(crate::own_exe::program()?)
         .arg("netrelay")
         .arg("--socket")
         .arg(socket)
@@ -245,7 +251,8 @@ pub fn launch(config: &str, run_as: Option<(u32, u32)>) -> Result<Helper, String
     if let Some(helper) = adopt() {
         return started(helper, START_TIMEOUT);
     }
-    let program = std::env::current_exe().map_err(|e| format!("this executable: {e}"))?;
+    // The build this process runs, though an update replaced it.
+    let program = crate::own_exe::program().map_err(|e| format!("this executable: {e}"))?;
     let helper = launch_program(&program, config, run_as).map_err(|e| e.to_string())?;
     started(helper, START_TIMEOUT)
 }

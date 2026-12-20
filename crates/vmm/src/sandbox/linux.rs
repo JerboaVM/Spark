@@ -256,9 +256,12 @@ fn landlock(profile: &Profile) -> Result<(), String> {
             // The helper is this executable again; the domain is inherited,
             // so it must be able to load itself and read what it reads at
             // start. It then closes the file system for itself entirely.
-            if let Ok(exe) = std::env::current_exe() {
-                rules.allow(&exe, FS_READ_FILE | FS_EXECUTE)?;
-            }
+            // The rule goes to the file this process runs, which its path
+            // may no longer name after an update (`own_exe`).
+            rules.allow(
+                Path::new(crate::own_exe::LINUX_SELF),
+                FS_READ_FILE | FS_EXECUTE,
+            )?;
             for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
                 rules.allow(Path::new(lib), READ | FS_EXECUTE)?;
             }

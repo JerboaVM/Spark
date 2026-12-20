@@ -246,15 +246,21 @@ impl Supervisor {
 
     /// Waits for `state`; panics with what the supervisor says otherwise.
     fn wait(&self, state: &str, within: Duration) -> Value {
+        self.wait_any(&[state], within)
+    }
+
+    /// Waits for one of `states`; panics with what the supervisor says
+    /// otherwise.
+    fn wait_any(&self, states: &[&str], within: Duration) -> Value {
         let start = Instant::now();
         loop {
             let now = self.state();
-            if now["state"] == state {
+            if states.iter().any(|s| now["state"] == *s) {
                 return now;
             }
             if start.elapsed() > within {
                 let ops = self.call("GET", "/operations", Value::Null).1;
-                panic!("waiting for {state}: {now}\noperations: {ops}");
+                panic!("waiting for {states:?}: {now}\noperations: {ops}");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -365,20 +371,22 @@ fn signal_counts(answer: &str, n: u64) -> Option<(u64, u64)> {
     Some((usr1.parse().ok()?, usr2.parse().ok()?))
 }
 
-#[test]
-fn a_served_v1_guest_survives_snapshot_cycles() {
+/// A VM to test: its guest's image and volume made, its configuration
+/// written. `tag` keeps the work directory, socket and port of each test
+/// apart (`port_offset` from the base port), since they run together.
+/// `None`, after saying so, when the fixtures are not given.
+fn prepare(tag: &str, port_offset: u16) -> Option<Fixture> {
     let (Some(kernel), Some(program), Some(burrow)) = (
         env("SPARK_CYCLES_KERNEL"),
         env("SPARK_CYCLES_PROGRAM"),
         env("SPARK_CYCLES_BURROW"),
     ) else {
-        eprintln!("snapshot cycles: skipped (SPARK_CYCLES_KERNEL, _PROGRAM and _BURROW are unset)");
-        return;
+        eprintln!("{tag}: skipped (SPARK_CYCLES_KERNEL, _PROGRAM and _BURROW are unset)");
+        return None;
     };
-    let cycles: u64 = env("SPARK_CYCLES").map_or(5, |c| c.parse().unwrap());
     let work = match env("SPARK_CYCLES_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::temp_dir().join(format!("spark-cycles-{}", std::process::id())),
+        Some(dir) => PathBuf::from(format!("{dir}{tag}")),
+        None => std::env::temp_dir().join(format!("spark-cycles-{}{tag}", std::process::id())),
     };
     let _ = fs::remove_dir_all(&work);
     for dir in ["home", "tmp", "tree/bin"] {
@@ -393,8 +401,8 @@ fn a_served_v1_guest_survives_snapshot_cycles() {
         } else {
             PathBuf::from("/tmp")
         }
-        .join(format!("spark-cycles-{}.sock", std::process::id())),
-        port: env("SPARK_CYCLES_PORT").map_or(18091, |p| p.parse().unwrap()),
+        .join(format!("spark-cycles-{}{tag}.sock", std::process::id())),
+        port: env("SPARK_CYCLES_PORT").map_or(18091, |p| p.parse::<u16>().unwrap()) + port_offset,
         run_as: env("SPARK_CYCLES_RUN_AS").map(|v| {
             let (u, g) = v.split_once(':').expect("SPARK_CYCLES_RUN_AS is uid:gid");
             (u.parse().unwrap(), g.parse().unwrap())
@@ -448,6 +456,31 @@ fn a_served_v1_guest_survives_snapshot_cycles() {
     });
     let config_path = work.join("config.json");
     fs::write(&config_path, config.to_string()).unwrap();
+    Some(Fixture {
+        t,
+        config: config_path,
+        volume,
+    })
+}
+
+struct Fixture {
+    t: Test,
+    config: PathBuf,
+    volume: PathBuf,
+}
+
+#[test]
+fn a_served_v1_guest_survives_snapshot_cycles() {
+    let Some(Fixture {
+        t,
+        config: config_path,
+        volume,
+    }) = prepare("", 0)
+    else {
+        return;
+    };
+    let cycles: u64 = env("SPARK_CYCLES").map_or(5, |c| c.parse().unwrap());
+    let work = t.work.clone();
 
     let mut sup = Supervisor::start(&t, Some(&config_path));
     let caps = sup.call("GET", "/capabilities", Value::Null).1;
@@ -616,4 +649,134 @@ fn a_served_v1_guest_survives_snapshot_cycles() {
         "snapshot cycles: {} passed",
         if snapshots { cycles } else { 0 }
     );
+}
+
+/// Puts another file where `installed` is, as an installer does: written
+/// beside it, then renamed over it. Whatever starts or reads `installed`
+/// from then on gets that file, which is not Spark.
+#[cfg(unix)]
+fn replace(installed: &Path) {
+    let next = installed.with_extension("next");
+    fs::write(&next, "not spark\n").unwrap();
+    fs::rename(&next, installed).unwrap();
+}
+
+/// An update replaces Spark's file while its VMs run, and they keep
+/// running on the old build. Everything the supervisor does that starts
+/// or names its own build must still be that build:
+///
+/// - a snapshot names it (the build a snapshot belongs to is a hash of the
+///   running executable), and Spark's own file loads it later;
+/// - on Linux, where the process runs a file that has no name any more, a
+///   new VMM started by the same supervisor (`InstanceStart` after an end)
+///   is that build, its network helper too (and the sandbox lets the VMM
+///   start it), and so is a restore in that supervisor.
+///
+/// Elsewhere a new VMM still starts from the executable's path: neither
+/// macOS nor Windows runs a program from a handle.
+#[cfg(unix)]
+#[test]
+fn a_vm_outlives_an_update_of_spark() {
+    const NAME: &str = "replaced binary";
+    let Some(Fixture { mut t, config, .. }) = prepare("-replaced", 1) else {
+        return;
+    };
+    let original = t.spark.clone();
+    let installed = t.work.join("install").join("spark");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::copy(&original, &installed).unwrap();
+    t.spark = installed.clone();
+
+    let sup = Supervisor::start(&t, Some(&config));
+    let caps = sup.call("GET", "/capabilities", Value::Null).1;
+    sup.wait("Running", Duration::from_secs(60));
+    assert_eq!(t.request(1, Duration::from_secs(30)), "ok 1 usr1=0 usr2=0");
+    replace(&installed);
+
+    let ok = |t: &Test, n: u64| {
+        let answer = t.request(n, Duration::from_secs(30));
+        assert!(
+            answer.starts_with(&format!("ok {n} ")),
+            "request {n}: {answer}"
+        );
+    };
+    let operations = |sup: &Supervisor| sup.call("GET", "/operations", Value::Null).1;
+    let snapshots = caps["snapshots"] == true && caps["gic"] != "v2";
+    let snapshot = t.work.join("snap");
+    if snapshots {
+        // Its first snapshot: the build was never hashed before.
+        sup.action("Pause");
+        sup.wait("Paused", Duration::from_secs(10));
+        sup.put("/snapshot/create", json!({ "snapshot_path": snapshot }));
+        sup.wait("Paused", Duration::from_secs(60));
+        assert!(
+            snapshot.join("manifest.json").exists(),
+            "snapshot after the update: {}",
+            operations(&sup)
+        );
+        sup.action("Resume");
+        sup.wait("Running", Duration::from_secs(10));
+        eprintln!("{NAME}: snapshot taken after the update");
+    }
+    ok(&t, 2);
+
+    if cfg!(target_os = "linux") {
+        // A new VMM of the old supervisor, with its network: the guest
+        // boots again on the same volume and serves.
+        sup.action("ForceStop");
+        sup.wait("Exited", Duration::from_secs(10));
+        sup.action("InstanceStart");
+        let state = {
+            let start = Instant::now();
+            loop {
+                let now = sup.state();
+                if now["state"] != "Starting" || start.elapsed() > Duration::from_secs(60) {
+                    break now;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(
+            state["state"],
+            "Running",
+            "started again after the update: {state}\noperations: {}",
+            operations(&sup)
+        );
+        ok(&t, 3);
+        eprintln!("{NAME}: the VM started again after the update");
+        if snapshots {
+            sup.action("ForceStop");
+            sup.wait("Exited", Duration::from_secs(10));
+            sup.put("/snapshot/load", json!({ "snapshot_path": snapshot }));
+            sup.wait("Paused", Duration::from_secs(60));
+            sup.action("Resume");
+            sup.wait("Running", Duration::from_secs(10));
+            // The snapshot's volume holds record 1.
+            ok(&t, 2);
+            eprintln!("{NAME}: the snapshot restored in the same supervisor");
+        }
+    }
+    sup.end();
+
+    if snapshots {
+        // The snapshot belongs to the build that took it, which Spark's
+        // own file is: a supervisor of it loads it.
+        t.spark = original;
+        let sup = Supervisor::start(&t, None);
+        let (net, security) = t.host_settings();
+        sup.put("/network-interfaces", net);
+        sup.put("/security", security);
+        sup.put("/snapshot/load", json!({ "snapshot_path": snapshot }));
+        let state = sup.wait_any(&["Paused", "Failed"], Duration::from_secs(60));
+        assert_eq!(
+            state["state"], "Paused",
+            "the snapshot taken after the update, loaded by the same build: {state}"
+        );
+        sup.action("Resume");
+        sup.wait("Running", Duration::from_secs(10));
+        ok(&t, 2);
+        sup.end();
+    }
+    let _ = fs::remove_dir_all(&t.work);
+    println!("{NAME}: passed");
 }

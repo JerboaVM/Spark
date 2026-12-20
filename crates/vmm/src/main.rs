@@ -21,6 +21,9 @@ mod gdb;
 mod jsonconfig;
 mod machine;
 mod os;
+// The supervisor's, which awaits a Windows API transport, and the helpers'.
+#[cfg_attr(not(unix), allow(dead_code))]
+mod own_exe;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod procstat;
 mod sandbox;
