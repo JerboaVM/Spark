@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 
 static FILE: OnceLock<Result<File, String>> = OnceLock::new();
 
-/// Opens this executable now, for [`file`] to read later. The supervisor
+/// Opens this executable now, for [`file()`] to read later. The supervisor
 /// calls it as it starts.
 pub fn remember() {
     let _ = file();
