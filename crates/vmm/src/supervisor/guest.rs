@@ -358,7 +358,7 @@ mod os {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, WaitForSingleObject,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, WaitForSingleObject,
     };
 
     #[link(name = "ntdll")]
@@ -468,9 +468,10 @@ mod os {
                 crate::vmmrole::EVENTS_HANDLE,
                 (events_child.as_raw_handle() as usize).to_string(),
             )
-            // A group of its own: Ctrl+C at the supervisor's console is
-            // the supervisor's to act on.
-            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED)
+            // A group of its own and no console window: Ctrl+C at the
+            // supervisor's console is the supervisor's to act on, and a
+            // detached/headless supervisor never opens a stray terminal tab.
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED | CREATE_NO_WINDOW)
             .stdin(Stdio::from(commands_child))
             .stdout(Stdio::inherit())
             .stderr(Stdio::piped());
