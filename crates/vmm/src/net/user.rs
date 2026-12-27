@@ -160,6 +160,12 @@ fn launch_program(program: &Path, config: &str, run_as: Option<(u32, u32)>) -> i
     }
     #[cfg(not(unix))]
     let _ = run_as;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = command
         .arg("usernet")
         .arg("--config")
@@ -185,10 +191,13 @@ pub fn launch_relay(socket: &Path) -> io::Result<Helper> {
     if let Some(helper) = adopt() {
         return Ok(helper);
     }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(crate::own_exe::program()?)
         .arg("netrelay")
         .arg("--socket")
         .arg(socket)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

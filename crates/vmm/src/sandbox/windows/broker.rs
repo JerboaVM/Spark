@@ -56,12 +56,12 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, SetThreadToken, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// `SE_GROUP_INTEGRITY`: the SID in a mandatory label is an integrity level.
@@ -724,7 +724,18 @@ pub fn spawn(
         startup.StartupInfo.hStdError = standard[2];
         startup.lpAttributeList = list;
         let mut info: PROCESS_INFORMATION = std::mem::zeroed();
-        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        // Restricted lockdown tokens (Vmm / Network) cannot launch a hidden
+        // conhost.exe under CREATE_NO_WINDOW; DETACHED_PROCESS suppresses any
+        // console allocation altogether (0 windows, 0 conhost) while keeping
+        // STARTF_USESTDHANDLES pipes intact.
+        let console_flag = match identity {
+            Identity::Relay => CREATE_NO_WINDOW,
+            Identity::Vmm | Identity::Network => DETACHED_PROCESS,
+        };
+        let flags = EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_UNICODE_ENVIRONMENT
+            | CREATE_SUSPENDED
+            | console_flag;
         if result.is_ok() {
             let created = match identity {
                 Identity::Relay => CreateProcessW(
